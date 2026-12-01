@@ -1,6 +1,7 @@
 import hashlib
 import os
 import os.path
+import pathlib
 import sys
 import tempfile
 import unittest
@@ -483,6 +484,149 @@ class Boto3TestCase(unittest.TestCase):
         # ...but saved under the legacy store path + tarball name.
         self.assertTrue(downloaded[0]["Filename"].endswith(
             store_path + "/" + tarball_name(GOOD_SPEC)))
+
+    def fetch_through_absolute_stub(self, blob_response, digest):
+        """Fetch GOOD_SPEC over b3:// from a legacy tree whose store object is a
+        stub redirecting by ABSOLUTE URL to a CAS blob in another bucket, as a
+        reapi:// build with --legacy-links-store writes it. The blob answers with
+        blob_response. Returns (fetch_tarball's result, keys head_object was asked
+        for, URLs fetched over HTTP, {path: bytes} left in the work dir)."""
+        from botocore.exceptions import ClientError
+        store_path = resolve_store_path(ARCHITECTURE, GOOD_HASH)
+        tarball_key = store_path + "/" + tarball_name(GOOD_SPEC)
+        blob = "https://s3.example/swift/v1/alibuild-cas/cas/sha256/%s/%s" % (
+            digest[:2], digest)
+        heads, requested = [], []
+
+        def paginate(Bucket, Delimiter, Prefix):
+            if Prefix.rstrip(Delimiter) == store_path:
+                return [{"Contents": [{"Key": tarball_key}]}]
+            return [{}]
+
+        def head_object(Bucket, Key):
+            heads.append(Key)
+            if Key == tarball_key:
+                return {"WebsiteRedirectLocation": blob}
+            raise ClientError({"Error": {"Code": "404"}}, "head_object")
+
+        def get(url, *args, **kw):
+            requested.append(url)
+            return blob_response if url == blob else MockRequest(None)
+
+        with tempfile.TemporaryDirectory() as workdir, \
+             patch("requests.get", side_effect=get):
+            # os.makedirs is patched out for this whole class, and this download
+            # really writes: make the store directory the real way.
+            pathlib.Path(workdir, store_path).mkdir(parents=True)
+            b3sync = sync.Boto3RemoteSync(
+                remoteStore="b3://alibuild-repo", writeStore="",
+                architecture=ARCHITECTURE, workdir=workdir)
+            b3sync.s3 = MagicMock(
+                get_paginator=lambda method: MagicMock(paginate=paginate),
+                head_object=head_object,
+                download_file=MagicMock(side_effect=AssertionError(
+                    "an absolute redirect is not a key in any bucket")))
+            result = b3sync.fetch_tarball(GOOD_SPEC)
+            left = {}
+            for d, _, files in os.walk(workdir):
+                for f in files:
+                    with open(os.path.join(d, f), "rb") as fp:
+                        left[os.path.relpath(os.path.join(d, f), workdir)] = fp.read()
+            if result:
+                result = (result[0], os.path.relpath(result[1], workdir))
+        return result, heads, requested, left
+
+    def test_tarball_download_follows_absolute_reapi_redirect(self) -> None:
+        """A stub naming its blob by absolute URL is fetched over HTTP and saved
+        under the legacy store path. Treating the URL as a key of our own bucket
+        ("https:/...") 404ed in head_object and killed the build."""
+        digest = hashlib.sha256(b"x" * 123456).hexdigest()
+        result, heads, requested, left = self.fetch_through_absolute_stub(
+            MockRequest([{"name": "blob"}]), digest)
+        store_file = resolve_store_path(ARCHITECTURE, GOOD_HASH) + "/" + tarball_name(GOOD_SPEC)
+        self.assertEqual(len(requested), 1)
+        self.assertFalse([k for k in heads if "http" in k],
+                         "the absolute target was used as a key: %s" % heads)
+        self.assertEqual(left, {store_file: b"x" * 123456})
+        self.assertEqual(result, (GOOD_HASH, store_file))
+
+    @patch("alibuild_helpers.sync.warning", new=MagicMock())
+    def test_absolute_redirect_blob_checked_against_its_digest(self) -> None:
+        """Bytes that do not hash to the digest the CAS path names are dropped:
+        no tarball, no exception, so the package is rebuilt."""
+        result, _, requested, left = self.fetch_through_absolute_stub(
+            MockRequest([{"name": "blob"}]), "ab" * 32)
+        self.assertEqual(len(requested), 1)
+        self.assertIsNone(result)
+        self.assertEqual(left, {})
+
+    @patch("alibuild_helpers.sync.warning", new=MagicMock())
+    def test_absolute_redirect_missing_blob_is_not_a_tarball(self) -> None:
+        """A stub whose CAS blob is gone (an expired ephemeral artifact) gives no
+        tarball and no exception, so the package is rebuilt."""
+        gone = MockRequest(None)
+        gone.iter_content = lambda chunk_size=10: iter([b"NoSuchKey"])
+        gone.headers["content-length"] = "9"
+        result, _, requested, left = self.fetch_through_absolute_stub(gone, "fa" * 32)
+        self.assertEqual(len(requested), 1)
+        self.assertIsNone(result)
+        self.assertEqual(left, {})
+
+    def upload_over_stub(self, redirect, blob_status):
+        """Publish GOOD_SPEC over b3:// where its link and store object already
+        exist, the store object being a reapi stub redirecting to `redirect`,
+        whose blob answers HTTP `blob_status` (absolute) or is missing from the
+        write bucket when blob_status is 404 (relative). Returns the keys
+        upload_file wrote."""
+        from botocore.exceptions import ClientError
+        store_path = resolve_store_path(ARCHITECTURE, GOOD_HASH)
+        tar_key = store_path + "/" + tarball_name(GOOD_SPEC)
+        link_key = resolve_links_path(ARCHITECTURE, PACKAGE) + "/" + tarball_name(GOOD_SPEC)
+        link_body = tar_key[len("TARS/"):]
+
+        def head_object(Bucket, Key):
+            if Key == tar_key:
+                return {"WebsiteRedirectLocation": redirect}
+            if Key == link_key:
+                return {}
+            if Key == redirect.lstrip("/") and blob_status == 200:
+                return {"ContentLength": 4096}
+            raise ClientError({"Error": {"Code": "404"}}, "head_object")
+
+        uploaded = []
+        b3sync = sync.Boto3RemoteSync(
+            remoteStore="b3://alibuild-repo", writeStore="b3://alibuild-repo",
+            architecture=ARCHITECTURE, workdir="/sw")
+        b3sync.s3 = MagicMock(
+            get_paginator=lambda method: MagicMock(paginate=lambda **kw: [{}]),
+            head_object=head_object,
+            get_object=lambda Bucket, Key: {"Body": BytesIO(link_body.encode())},
+            upload_file=MagicMock(side_effect=lambda **kw: uploaded.append(kw["Key"])))
+        with patch("os.listdir", new=MagicMock(return_value=[])), \
+             patch("os.path.islink", new=MagicMock(return_value=True)), \
+             patch("os.readlink", new=MagicMock(return_value="../../" + link_body)), \
+             patch("alibuild_helpers.sync.warning", new=MagicMock()), \
+             patch("requests.head", new=MagicMock(
+                 return_value=MagicMock(status_code=blob_status))):
+            b3sync.upload_symlinks_and_tarball(GOOD_SPEC)
+        return uploaded, tar_key
+
+    def test_upload_replaces_stub_whose_blob_is_gone(self) -> None:
+        """A stub whose CAS blob expired is replaced by the real tarball. Without
+        this, the stub counted as "already uploaded": every later build of the
+        hash failed to fetch it, rebuilt, and skipped the upload again."""
+        for redirect in ("https://s3.example/swift/v1/alibuild-cas/cas/sha256/ab/" + "ab" * 32,
+                         "/cas/sha256/ab/" + "ab" * 32):
+            uploaded, tar_key = self.upload_over_stub(redirect, 404)
+            self.assertEqual(uploaded, [tar_key], redirect)
+
+    def test_upload_keeps_stub_whose_blob_exists(self) -> None:
+        """A stub whose blob is still there is a complete publication: nothing
+        is uploaded over it."""
+        for redirect in ("https://s3.example/swift/v1/alibuild-cas/cas/sha256/ab/" + "ab" * 32,
+                         "/cas/sha256/ab/" + "ab" * 32):
+            uploaded, _ = self.upload_over_stub(redirect, 200)
+            self.assertEqual(uploaded, [], redirect)
 
     @patch("os.listdir", new=lambda path: (
         [tarball_name(GOOD_SPEC)] if path.endswith("-" + GOOD_SPEC["revision"]) else

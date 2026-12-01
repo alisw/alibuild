@@ -744,6 +744,17 @@ class Boto3RemoteSync:
         fetch_key = tarball
         fetch_bucket = self.legacyReadStore
         redirect = meta.get("WebsiteRedirectLocation")
+        dest = os.path.join(self.workdir, store_path, os.path.basename(tarball))
+        if redirect and redirect.startswith(("http://", "https://")):
+          # An ABSOLUTE target: the store was written with --legacy-links-store,
+          # so this tree and the CAS blobs are in different buckets and the stub
+          # names the blob by its public URL. It is not a key in any bucket we
+          # hold a client for -- stripping the slash and asking our own bucket
+          # for "https:/..." 404s, and nothing above catches that -- so fetch it
+          # over HTTP, as HttpRemoteSync does for the same stubs.
+          if self._fetch_absolute_redirect(redirect, dest):
+            return pkg_hash, dest
+          continue
         if redirect:
           fetch_key = redirect.lstrip("/")
           fetch_bucket = self.remoteStore
@@ -753,7 +764,6 @@ class Boto3RemoteSync:
         total_size = int(meta.get("ContentLength", 0))
         debug("Downloading tarball for %s@%s: %s (%d MB)", spec["package"],
               spec["version"], tarball, total_size >> 20)
-        dest = os.path.join(self.workdir, store_path, os.path.basename(tarball))
         # boto3 invokes Callback with the per-chunk *delta*, not the cumulative
         # total; byte_progress accumulates it (a raw delta looks stuck at 256 KB).
         self.s3.download_file(
@@ -765,6 +775,61 @@ class Boto3RemoteSync:
     debug("Remote has no tarballs for %s with hashes %s", spec["package"],
           ", ".join(spec["remote_hashes"]))
     return None
+
+  def _is_dangling_stub(self, key):
+    """Whether the legacy store object at key redirects to a blob that is gone.
+
+    Only a definite "not found" counts. Anything else -- a plain tarball, a
+    reachable blob, an error while checking -- returns False, because the
+    caller then overwrites the store object, and doing that on a transient
+    error would replace a good stub for nothing."""
+    from botocore.exceptions import ClientError
+    try:
+      redirect = self.s3.head_object(Bucket=self.legacyWriteStore,
+                                     Key=key).get("WebsiteRedirectLocation")
+    except ClientError:
+      return False        # not there at all, or unreadable: not ours to judge
+    if not isinstance(redirect, str) or not redirect:
+      return False        # a plain tarball
+    try:
+      if redirect.startswith(("http://", "https://")):
+        resp = requests.head(redirect, timeout=15, allow_redirects=True)
+        return resp.status_code == 404
+      # Relative: the blob is in the bucket we write artifacts to (the CAS
+      # bucket for reapi://, the one bucket for a single-bucket store).
+      self.s3.head_object(Bucket=self.writeStore, Key=redirect.lstrip("/"))
+      return False
+    except ClientError as err:
+      return err.response["Error"]["Code"] in ("404", "NoSuchKey")
+    except RequestException as err:
+      debug("Could not check %s's redirect target: %s", key, err)
+      return False
+
+  def _fetch_absolute_redirect(self, url, dest):
+    """Download the blob an absolute store redirect names to dest, over HTTP.
+
+    A content-addressed target names its own digest, so the bytes are checked
+    against it. Returns False, leaving nothing at dest, when the blob is gone
+    (an expired ephemeral artifact) or does not match: the package is then not
+    available and gets rebuilt, which is what the HTTP and reapi backends do."""
+    debug("Store object redirects to %s; fetching it over HTTP", url)
+    # Always verified: --insecure is about the store endpoint we write through
+    # (a loopback proxy, say), never about the public CAS URL a stub names.
+    http = HttpRemoteSync(remoteStore=url, architecture=self.architecture,
+                          workdir=self.workdir, insecure=False)
+    if not http.getRetry(url, dest=dest):
+      return False
+    cas_digest = re.search(r"(?:^|/)cas/sha256/[0-9a-f]{2}/([0-9a-f]{64})$", url)
+    if cas_digest:
+      sha256 = hashlib.sha256()
+      with open(dest, "rb") as tarball:
+        for chunk in iter(lambda: tarball.read(1 << 20), b""):
+          sha256.update(chunk)
+      if sha256.hexdigest() != cas_digest.group(1):
+        warning("GET %s: content does not match its sha256, ignoring it", url)
+        os.unlink(dest)
+        return False
+    return True
 
   def fetch_symlinks(self, spec) -> None:
     from botocore.exceptions import ClientError
@@ -857,6 +922,15 @@ class Boto3RemoteSync:
     link_path = os.path.join(resolve_links_path(self.architecture, spec["package"]),
                              tarball)
     tar_exists = self._s3_key_exists(tar_path)
+    if tar_exists and self._is_dangling_stub(tar_path):
+      # The store object is a reapi redirect stub whose CAS blob has expired.
+      # It "exists", but no reader can get a tarball out of it, so treat it as
+      # missing: otherwise every later build of this hash fails to fetch it,
+      # rebuilds, and then skips the upload because the stub is still there.
+      # The link stays: it names this hash, so the ownership check below
+      # accepts it, and the upload replaces the stub with real bytes.
+      warning("%s is a redirect stub whose blob is gone; replacing it.", tar_path)
+      tar_exists = False
     link_exists = self._s3_key_exists(link_path)
     if tar_exists and link_exists:
       debug("%s exists on S3 already, not uploading", tarball)
