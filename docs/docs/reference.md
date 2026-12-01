@@ -376,6 +376,29 @@ For a more complete example see
 You can limit which defaults can be applied to a given package by using the
 `valid_defaults` key.
 
+### Per-architecture variables
+
+A variable that only means something on some architectures can be set in
+`arch_env`, which maps a regular expression on the architecture (matched
+with `re.match`, as in `requires`) to variables applied over `env`:
+
+```yaml
+env:
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+arch_env:
+  "osx.*":
+    MACOSX_DEPLOYMENT_TARGET: '26.0'
+```
+
+Every variable in the defaults' `env` is part of the hash of every package,
+on every architecture. Setting a macOS-only variable in `env` therefore
+rebuilds everything on Linux too, whereas changing a value under `arch_env`
+only changes the hashes of the architectures its regular expression
+matches.
+
+aliBuild versions before `arch_env` existed ignore it and use `env`, so keep
+a value there as long as such versions build with these defaults.
+
 ### Architecture defaults
 
 Architecture defaults are similar to normal defaults but they are
@@ -387,7 +410,12 @@ Their filename is always:
     defaults-<arch>.sh
 
 where `<arch>` is the current architecture. They have precedence over normal
-defaults.
+defaults, including their `arch_env`; their `disable` list is added to the
+normal defaults' one.
+
+aliBuild up to v2.0.5 does not read this file correctly and fails on any
+architecture for which it exists, whenever the normal defaults have a
+`disable` list. Prefer `arch_env` while such versions are in use.
 
 ## Relocation
 

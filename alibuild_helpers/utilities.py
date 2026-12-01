@@ -395,16 +395,37 @@ def readDefaults(configDir, defaults, error, architecture):
   if err:
     error(err)
     sys.exit(1)
+  # arch_env: {<regex>: {VAR: value}}, applied over env for every regex that
+  # matches the architecture (re.match, as for "pkg:<regex>" requirements).
+  # It lives in the header because aliBuild versions that predate it ignore
+  # it there: they keep the plain env, which then acts as the fallback. And
+  # the header is not part of any hash, so an architecture no regex matches
+  # (Linux, for an "osx.*" entry) keeps exactly the hashes it had.
+  archEnv = defaultsMeta.get("arch_env") or {}
+  if not isinstance(archEnv, dict) or \
+     not all(isinstance(v, dict) for v in archEnv.values()):
+    error("In %s: arch_env must map architecture regexes to dictionaries "
+          "of variables" % defaultsFilename)
+    sys.exit(1)
+  for matcher, env in archEnv.items():
+    if re.match(matcher, architecture):
+      defaultsMeta.setdefault("env", OrderedDict()).update(env)
   archDefaults = f"{configDir}/defaults-{architecture}.sh"
-  archMeta = {}
-  archBody = ""
   if exists(archDefaults):
-    err, archMeta, archBody = parseRecipe(getRecipeReader(defaultsFilename))
+    # Up to v2.0.5 the general defaults were parsed a second time here instead
+    # of this file, and merging their "disable" list raised AttributeError:
+    # those versions fail on any architecture that has such a file, so prefer
+    # arch_env above for as long as they are in use.
+    err, archMeta, archBody = parseRecipe(getRecipeReader(archDefaults))
     if err:
       error(err)
       sys.exit(1)
-    for x in ["env", "disable", "overrides"]:
-      defaultsMeta.setdefault(x, {}).update(archMeta.get(x, {}))
+    for x in ["env", "overrides"]:
+      if archMeta.get(x):
+        defaultsMeta.setdefault(x, OrderedDict()).update(archMeta[x])
+    if archMeta.get("disable"):
+      defaultsMeta["disable"] = asList(defaultsMeta.get("disable", [])) + \
+        asList(archMeta["disable"])
     defaultsBody += "\n# Architecture defaults\n" + archBody
   return (defaultsMeta, defaultsBody)
 
