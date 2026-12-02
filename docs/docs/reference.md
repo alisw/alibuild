@@ -4,6 +4,7 @@ layout: main
 ---
 
 1. [Recipe formats](#recipe-formats)
+    1. [Searching several directories: `BITS_PATH`](#searching-several-directories-bits_path)
     1. [The header](#the-header)
     2. [The body](#the-body)
     3. [Defaults, common requirements for builds](#defaults)
@@ -17,6 +18,35 @@ specified via the `-c` option and defaults to _alidist_.
 The recipes themselves are called `<package>.sh` where `<package>` is the name
 of the package whose build recipe is described. Please note that all recipe
 filenames are lowercase: _e.g._ the recipe for `ROOT` will be in `root.sh`.
+
+### Searching several directories: `BITS_PATH`
+
+Recipes can also come from directories other than the `-c` one, listed in the
+`BITS_PATH` environment variable, separated by colons as in `PATH`:
+
+```bash
+export BITS_PATH=/home/user/my-recipes:extra
+aliBuild build O2 --defaults o2
+```
+
+For every package, and for the `defaults-<name>.sh` selected with
+`--defaults`, aliBuild looks in each `BITS_PATH` directory in order and then in
+the `-c` directory, and takes the first `<package>.sh` it finds. So a recipe in
+a `BITS_PATH` directory replaces the one of the same name in alidist, and the
+`-c` directory is always searched last.
+
+- A relative entry is taken relative to the `-c` directory, not to the current
+  directory: above, `extra` means `alidist/extra`.
+- Empty entries and a trailing colon are ignored; an unset or empty
+  `BITS_PATH` means only the `-c` directory is searched.
+- Some files are only read from the `-c` directory: the architecture defaults
+  (`defaults-<arch>.sh`, see [below](#architecture-defaults)), and the list of
+  available defaults printed when the one requested does not exist.
+- A recipe pinned to a commit in a defaults' `overrides` (`ROOT@<ref>`, see
+  [Defaults](#defaults)) is read with `git show` from that commit of the `-c`
+  repository, whatever `BITS_PATH` says. The `-c` directory must then be a
+  git repository. aliBuild v1.17.15 to v2.0.6 cannot find such a
+  recipe and stop with `Package ROOT not found`.
 
 The recipe itself is made up of two parts: an header, and the actual build
 script, separated by three dashes (`---`) standalone.
