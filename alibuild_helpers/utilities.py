@@ -452,7 +452,7 @@ class GitReader:
     m = re.search(r'^dist:(.*)@([^@]+)$', self.url)
     fn, gh = m.groups()
     err, d = git(("show", f"{gh}:{fn.lower()}.sh"),
-                 directory=self.configDir)
+                 directory=self.configDir, check=False)
     if err:
       raise RuntimeError("Cannot read recipe {fn} from reference {gh}.\n"
                          "Make sure you run first (this will not alter your recipes):\n"
@@ -543,6 +543,11 @@ def getPkgDirs(configDir):
   return pkgDirs
 
 def resolveFilename(taps: dict, pkg: str, configDir: str):
+  # A recipe pinned in the defaults' overrides (PKG@<ref>) is read with
+  # "git show" from the -c repository: it is not a file to look for, and no
+  # BITS_PATH directory can shadow it.
+  if pkg in taps:
+    return (taps[pkg], os.path.abspath(configDir))
   for d in getPkgDirs(configDir):
     filename = checkForFilename(taps, pkg, d)
     if os.path.exists(filename):

@@ -460,6 +460,16 @@ class TestUtilities(unittest.TestCase):
           self.assertEqual(resolveFilename({}, "zlib", "alidost"), (None, None))
           self.assertEqual(resolveFilename({}, "python", "alidist"), ("/bar/python.sh", "/bar"))
 
+      # A recipe pinned in the defaults' overrides is not a file: it is read
+      # from the -c repository at that ref, whatever BITS_PATH contains.
+      taps = {"root": "dist:ROOT@v6-32-00"}
+      with patch.object(os.path, "exists", fake_exists), \
+            patch.object(os.path, "abspath", fake_abspath), \
+            patch.object(os, "environ", {"BITS_PATH": "/bar:/foo"}):
+          self.assertEqual(resolveFilename(taps, "root", "alidist"),
+                           ("dist:ROOT@v6-32-00", "/fake/alidist"))
+          self.assertEqual(resolveFilename(taps, "python", "alidist"), ("/bar/python.sh", "/bar"))
+
 
 class TestTopologicalSort(unittest.TestCase):
     """Check that various properties of topological sorting hold."""
