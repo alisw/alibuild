@@ -427,8 +427,9 @@ aliBuild reconstruct O2 --version nightly-20261015 \
 `aliBuild migrate` turns tarballs from a classic store into reapi entries, so
 that releases built before any of this existed become installable and
 reconstructible. For each tarball it reads the embedded `.meta.json` provenance,
-recovers the full recipe from the alidist commit recorded there, synthesises the
-Action Cache entry, and writes the CAS blob, the recipe blob, the entry, the
+takes the full recipe from it (tarballs built by aliBuild 2.0 archive it there,
+including those uploaded to a classic store only) or else recovers it from the
+alidist commit recorded there (aliBuild 1.x), synthesises the Action Cache entry, and writes the CAS blob, the recipe blob, the entry, the
 legacy redirect and the per-package link. The old store is only ever read, never
 written.
 
