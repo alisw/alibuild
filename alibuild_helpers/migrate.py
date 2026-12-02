@@ -395,6 +395,28 @@ def _github_raw_base(remote_url):
   return "https://raw.githubusercontent.com/" + (match.group(1) if match else "alisw/alidist")
 
 
+def recipe_from_meta(meta, tarball_path):
+  """The recipe an aliBuild 2.0 tarball archives in its .meta.json, or None.
+
+  Such a tarball is normally in the Action Cache already, and the migration
+  loop skips it as present before getting here. It reaches migrate when it was
+  uploaded to a plain legacy store, with no Action Cache to write to (e.g. a
+  Jenkins daily run with aliBuild 2.0 against b3://). It records no alidist
+  commit, so the archived recipe is the only way to migrate it -- and the
+  better one, being exactly what was built. A text that does not match its
+  recorded digest is not trusted (None: fall back to the alidist commit)."""
+  archived = meta.get("recipe") or {}
+  text = archived.get("text")
+  if not text:
+    return None
+  digest = "sha256:" + hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()
+  if archived.get("digest") not in (None, digest):
+    warning("%s: the archived recipe does not match its digest %s; ignoring it",
+            tarball_path, archived.get("digest"))
+    return None
+  return text
+
+
 def recover_recipe(alidist_dir, alidist_commit, package):
   """Recover the full recipe of `package` at the recorded alidist commit.
 
@@ -805,21 +827,20 @@ def migrate_tarball(sync, tarball_path, alidist_dir, container_override=None,
             tarball_path)
     return None
   container = container_for_migration(meta["architecture"], container_override)
-  # Only legacy tarballs carry an alidist commit; current builds record it in the AC
-  # entry. Checked before the try below, whose handler would otherwise raise a
-  # second KeyError while reporting the first.
-  alidist_commit = (meta.get("alidist") or {}).get("commit")
-  if not alidist_commit:
-    warning("%s records no alidist commit; skipping (not a legacy tarball -- "
-            "current builds archive the recipe and are already in the ledger)",
-            tarball_path)
-    return None
-  try:
-    recipe = recover_recipe(alidist_dir, alidist_commit, meta["package"]["name"])
-  except Exception as exc:   # pylint: disable=broad-except
-    warning("Could not recover recipe for %s from alidist@%s: %s",
-            meta["package"]["name"], alidist_commit, exc)
-    return None
+  recipe = recipe_from_meta(meta, tarball_path)
+  if recipe is None:
+    # aliBuild 1.x tarballs record the alidist commit instead of the recipe.
+    alidist_commit = (meta.get("alidist") or {}).get("commit")
+    if not alidist_commit:
+      warning("%s records neither its recipe nor an alidist commit; skipping "
+              "(not migratable)", tarball_path)
+      return None
+    try:
+      recipe = recover_recipe(alidist_dir, alidist_commit, meta["package"]["name"])
+    except Exception as exc:   # pylint: disable=broad-except
+      warning("Could not recover recipe for %s from alidist@%s: %s",
+              meta["package"]["name"], alidist_commit, exc)
+      return None
   if verify:
     ok, reason = verify_recovered_recipe(meta, recipe)
     if not ok:
