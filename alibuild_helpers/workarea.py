@@ -7,9 +7,9 @@ import shutil
 import tempfile
 from collections import OrderedDict
 
-from alibuild_helpers.log import dieOnError, debug, error
+from alibuild_helpers.log import dieOnError, debug, error, warning
 from alibuild_helpers.scm import SCMError
-from alibuild_helpers.utilities import call_ignoring_oserrors, symlink, short_commit_hash, asList
+from alibuild_helpers.utilities import call_ignoring_oserrors, symlink, short_commit_hash, asList, resolve_tag
 
 FETCH_LOG_NAME = "fetch-log.txt"
 
@@ -32,10 +32,25 @@ def has_pinned_commit(scm, spec, referenceRepo):
   likely to be throttled, and a 403 there is fatal to the whole build.
   """
   tag = str(spec.get("tag", ""))
-  if not IMMUTABLE_TAG_RE.match(tag):
-    return False
+  return bool(IMMUTABLE_TAG_RE.match(tag)) and has_commit(scm, tag, referenceRepo)
+
+
+def has_fetched_tag(scm, spec, referenceRepo):
+  """True if the spec's tag is a tag -- not a branch -- the reference repo has.
+
+  Then a failed fetch can be survived: the build needs nothing new from the
+  upstream. A branch is never trusted, as its local head may be stale, and
+  silently building old code is worse than failing. (A pinned commit the repo
+  has never gets this far: has_pinned_commit skips its fetch.)
+  """
+  tag = resolve_tag(spec)
+  return (has_commit(scm, "refs/tags/" + tag, referenceRepo) and
+          not has_commit(scm, "refs/heads/" + tag, referenceRepo))
+
+
+def has_commit(scm, ref, referenceRepo):
   try:
-    err, _ = scm.exec(scm.hasCommitCmd(tag), directory=referenceRepo,
+    err, _ = scm.exec(scm.hasCommitCmd(ref), directory=referenceRepo,
                       check=False, prompt=False)
   except (NotImplementedError, SCMError, OSError):
     # An SCM that cannot answer the question gets the old behaviour.
@@ -72,6 +87,14 @@ def logged_scm(scm, package, referenceSources,
   if logOutput:
     debug(output)
   if err:
+    log_scm_failure(scm, package, referenceSources, command, directory, err)
+  debug("Done %s %s for repository for %s", scm.name.lower(), command[0], package)
+  return output
+
+
+def log_scm_failure(scm, package, referenceSources, command, directory, err):
+  """Record a failed SCM command in fetch-log.txt for the CI, and abort."""
+  if err:
     try:
       with codecs.open(os.path.join(referenceSources, FETCH_LOG_NAME),
                        "a", encoding="utf-8", errors="replace") as logf:
@@ -82,8 +105,6 @@ def logged_scm(scm, package, referenceSources,
       error("Could not write error log from SCM command:", exc_info=exc)
   dieOnError(err, "Error during %s %s for reference repo for %s." %
              (scm.name.lower(), command[0], package))
-  debug("Done %s %s for repository for %s", scm.name.lower(), command[0], package)
-  return output
 
 
 def updateReferenceRepoSpec(referenceSources, p, spec,
@@ -149,7 +170,32 @@ def updateReferenceRepo(referenceSources, p, spec,
   elif fetch:
     ref_match_rule = asList(spec.get("ref_match_rule", ["+refs/tags/*:refs/tags/*", "+refs/heads/*:refs/heads/*"]))
     cmd = scm.fetchCmd(spec["source"], *ref_match_rule)
-    logged_scm(scm, p, referenceSources, cmd, referenceRepo, allowGitPrompt)
+    err, output = scm.exec(cmd, directory=referenceRepo, check=False, prompt=allowGitPrompt)
+    debug(output)
+    if not err:
+      pass
+    elif has_fetched_tag(scm, spec, referenceRepo):
+      # Nothing to log in fetch-log.txt: the build goes on.
+      warning("Could not update the reference repo for %s (%s %s exited with %d), "
+              "but it already has tag %s: using it as it is", p, scm.name.lower(),
+              cmd[0], err, spec["tag"])
+    elif os.path.islink(referenceRepo) or not is_writeable(referenceRepo):
+      log_scm_failure(scm, p, referenceSources, cmd, referenceRepo, err)
+    else:
+      # A fetch can fail locally in a mirror that git can no longer repack: an
+      # existing partial clone has crashed pack-objects. Clone a fresh one, and
+      # replace the old one only once the clone has succeeded.
+      warning("Could not update the reference repo for %s (%s %s exited with %d): "
+              "cloning it again", p, scm.name.lower(), cmd[0], err)
+      fresh = referenceRepo + ".reclone"
+      shutil.rmtree(fresh, ignore_errors=True)
+      try:
+        cmd = scm.cloneReferenceCmd(spec["source"], fresh, usePartialClone)
+        logged_scm(scm, p, referenceSources, cmd, ".", allowGitPrompt)
+        shutil.rmtree(referenceRepo)
+        os.rename(fresh, referenceRepo)
+      finally:
+        shutil.rmtree(fresh, ignore_errors=True)
 
   return referenceRepo  # reference is read-write
 

@@ -1,6 +1,6 @@
 from os import getcwd
 import unittest
-from unittest.mock import patch, MagicMock  # In Python 3, mock is built-in
+from unittest.mock import call, patch, MagicMock  # In Python 3, mock is built-in
 from collections import OrderedDict
 
 from alibuild_helpers.workarea import updateReferenceRepoSpec
@@ -180,6 +180,113 @@ class WorkareaTestCase(unittest.TestCase):
             "fetch", "-f", "--prune", "--filter=blob:none", spec["source"],
             "+refs/tags/*:refs/tags/*", "+refs/heads/*:refs/heads/*",
         ], directory="%s/sw/MIRROR/aliroot" % getcwd(), check=False, prompt=True)
+
+
+FETCH_CRASH = 128, "BUG: builtin/pack-objects.c: should_include_obj ...\nfatal: index-pack failed"
+
+
+@patch("alibuild_helpers.workarea.debug", new=MagicMock())
+@patch("alibuild_helpers.git.clone_speedup_options",
+       new=MagicMock(return_value=["--filter=blob:none"]))
+@patch("os.path.exists", new=MagicMock(return_value=True))
+@patch("os.path.islink", new=MagicMock(return_value=False))
+@patch("os.makedirs", new=MagicMock())
+@patch("alibuild_helpers.workarea.is_writeable", new=MagicMock(return_value=True))
+@patch("alibuild_helpers.workarea.warning")
+@patch("alibuild_helpers.workarea.os.rename")
+@patch("alibuild_helpers.workarea.shutil.rmtree")
+@patch("codecs.open")
+@patch("alibuild_helpers.git.git")
+class FailedFetchTestCase(unittest.TestCase):
+    """A fetch into an existing mirror that fails must not always kill the build."""
+
+    mirror = "%s/sw/MIRROR/aliroot" % getcwd()
+
+    def update(self, mock_git, answers, tag="v2.3.0"):
+        """Run updateReferenceRepoSpec, git answering in turn with answers[command]."""
+        def fake_git(args, directory=".", check=True, prompt=True):
+            key = " ".join(args[:3]) if args[0] == "cat-file" else args[0]
+            return answers[key].pop(0)
+        mock_git.side_effect = fake_git
+        spec = MOCK_SPEC.copy()
+        spec["tag"] = tag
+        updateReferenceRepoSpec(referenceSources="sw/MIRROR", p="AliRoot",
+                                spec=spec, fetch=True)
+        return [c[0][0][0] for c in mock_git.call_args_list], spec
+
+    def test_tag_present_continues(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """The mirror has the pinned tag: warn and build from it, untouched."""
+        commands, spec = self.update(mock_git, {
+            "fetch": [FETCH_CRASH],
+            "cat-file -e refs/tags/v2.3.0^{commit}": [(0, "")],
+            "cat-file -e refs/heads/v2.3.0^{commit}": [(128, "")],
+        })
+        self.assertEqual(commands, ["fetch", "cat-file", "cat-file"])
+        self.assertEqual(spec["reference"], self.mirror)
+        mock_warning.assert_called_once()
+        mock_rmtree.assert_not_called()
+        mock_open.assert_not_called()   # no failure in fetch-log.txt for the CI
+
+    def test_tag_absent_reclones(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """The mirror lacks the tag: clone a fresh one, then swap it in."""
+        commands, spec = self.update(mock_git, {
+            "fetch": [FETCH_CRASH],
+            "cat-file -e refs/tags/v2.3.0^{commit}": [(128, "")],
+            "clone": [(0, "")],
+        })
+        self.assertEqual(commands, ["fetch", "cat-file", "clone"])
+        self.assertEqual(mock_git.call_args_list[-1][0][0],
+                         ["clone", "--bare", spec["source"], self.mirror + ".reclone",
+                          "--filter=blob:none"])
+        mock_rmtree.assert_any_call(self.mirror)
+        mock_rename.assert_called_once_with(self.mirror + ".reclone", self.mirror)
+        self.assertEqual(spec["reference"], self.mirror)
+        mock_open.assert_not_called()
+
+    def test_reclone_fails(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """The fresh clone fails too: abort as before, keeping the old mirror."""
+        with self.assertRaises(SystemExit):
+            self.update(mock_git, {
+                "fetch": [FETCH_CRASH],
+                "cat-file -e refs/tags/v2.3.0^{commit}": [(128, "")],
+                "clone": [(128, "fatal: unable to access")],
+            })
+        self.assertNotIn(call(self.mirror), mock_rmtree.call_args_list)
+        mock_rmtree.assert_called_with(self.mirror + ".reclone", ignore_errors=True)
+        mock_rename.assert_not_called()
+        mock_open.assert_called_once()  # the failed clone is in fetch-log.txt
+
+    def test_branch_is_not_trusted(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """A branch named like a tag may be stale, so it is cloned again."""
+        commands, _ = self.update(mock_git, {
+            "fetch": [FETCH_CRASH],
+            "cat-file -e refs/tags/master^{commit}": [(0, "")],
+            "cat-file -e refs/heads/master^{commit}": [(0, "")],
+            "clone": [(0, "")],
+        }, tag="master")
+        self.assertEqual(commands, ["fetch", "cat-file", "cat-file", "clone"])
+        mock_rename.assert_called_once_with(self.mirror + ".reclone", self.mirror)
+
+    def test_branch_reclone_fails(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """A branch cannot be fetched or cloned: fail rather than build old code."""
+        with self.assertRaises(SystemExit):
+            self.update(mock_git, {
+                "fetch": [FETCH_CRASH],
+                "cat-file -e refs/tags/master^{commit}": [(128, "")],
+                "clone": [(128, "fatal: unable to access")],
+            }, tag="master")
+        mock_rename.assert_not_called()
+
+    def test_foreign_mirror_is_kept(self, mock_git, mock_open, mock_rmtree, mock_rename, mock_warning):
+        """A mirror aliBuild cannot write is never removed: abort as before."""
+        with self.assertRaises(SystemExit), \
+             patch("alibuild_helpers.workarea.is_writeable", new=lambda d: d.endswith("MIRROR")):
+            self.update(mock_git, {
+                "fetch": [FETCH_CRASH],
+                "cat-file -e refs/tags/v2.3.0^{commit}": [(128, "")],
+            })
+        mock_rmtree.assert_not_called()
+        mock_open.assert_called_once()  # the failed fetch is in fetch-log.txt
 
 
 if __name__ == '__main__':
