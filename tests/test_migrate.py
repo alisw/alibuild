@@ -226,6 +226,54 @@ class MigrateTestCase(unittest.TestCase):
         self.assertIn("build zlib", recipe)               # recovered from alidist
         self.assertEqual(entry["action"]["package"], "zlib")
 
+    def _meta_with_archived_recipe(self, text, digest=None):
+        """The .meta.json of an aliBuild 2.0 build: the recipe, no alidist commit."""
+        meta = json.loads(json.dumps(META))
+        del meta["alidist"], meta["alibuild_version"]
+        meta["recipe"] = {
+            "digest": digest or "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+            "text": text, "env": {}, "append_path": {}, "prepend_path": {}}
+        return meta
+
+    def test_migrate_tarball_uses_the_archived_recipe(self):
+        # A 2.0 build uploaded to a legacy store only (no Action Cache): it has
+        # no alidist commit, and used to be skipped as "already in the ledger".
+        text = "package: zlib\nversion: v1.3.1\n---\narchived zlib\n"
+        path = self._write_tarball(self._meta_with_archived_recipe(text))
+        sync = FakeReapiSync()
+        self.assertEqual(migrate_tarball(sync, path, None), "z" * 40)
+        entry, _, recipe = sync.calls[0]
+        self.assertEqual(recipe, text)
+        self.assertEqual(entry["action"]["recipeDigest"],
+                         "sha256:" + hashlib.sha256(text.encode()).hexdigest())
+
+    def test_migrate_tarball_prefers_the_archived_recipe(self):
+        alidist, commit = self._make_alidist()
+        text = "package: zlib\nversion: v1.3.1\n---\narchived zlib\n"
+        meta = self._meta_with_archived_recipe(text)
+        meta["alidist"] = {"commit": commit}
+        sync = FakeReapiSync()
+        migrate_tarball(sync, self._write_tarball(meta), alidist)
+        self.assertIn("archived zlib", sync.calls[0][2])
+
+    def test_migrate_tarball_distrusts_a_mismatched_archived_recipe(self):
+        text = "package: zlib\n---\narchived zlib\n"
+        meta = self._meta_with_archived_recipe(text, digest="sha256:" + "0" * 64)
+        sync = FakeReapiSync()
+        self.assertIsNone(migrate_tarball(sync, self._write_tarball(meta), None))
+        self.assertEqual(sync.calls, [])
+        # ... and uses the alidist commit instead when there is one.
+        alidist, commit = self._make_alidist()
+        meta["alidist"] = {"commit": commit}
+        migrate_tarball(sync, self._write_tarball(meta), alidist)
+        self.assertIn("build zlib", sync.calls[0][2])
+
+    def test_migrate_tarball_skips_without_recipe_or_commit(self):
+        meta = json.loads(json.dumps(META))   # alidist commit None, no recipe
+        sync = FakeReapiSync()
+        self.assertIsNone(migrate_tarball(sync, self._write_tarball(meta), None))
+        self.assertEqual(sync.calls, [])
+
     def test_migrate_tarball_skips_without_meta(self):
         alidist, _ = self._make_alidist()
         path = os.path.join(self.tmp, "nometa.tar.gz")
